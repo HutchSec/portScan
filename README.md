@@ -1,17 +1,17 @@
 # portScan
 
-A Bash wrapper around Nmap that runs a fast two-phase scan and writes one XML file with everything [nmapVisualizer](https://github.com/HutchSec/nmapVisualizer) uses: service versions, CPEs, OS guesses, NSE script output and CVE data.
+A Bash wrapper around Nmap that runs a fast two-phase scan and writes one XML file with everything [nmapVisualizer](https://github.com/HutchSec/nmapVisualizer) uses: service versions, CPEs, NSE script output and CVE data.
 
-1. **Discovery:** a SYN scan of all 65535 TCP ports to find what is open.
-2. **Detail:** service and OS detection plus NSE scripts, run only on the open TCP ports and the most common UDP ports, in a single Nmap run.
+1. **Discovery:** all 65535 TCP ports with `--min-rate 1000 --max-retries 5 --max-rtt-timeout 1000ms -Pn`.
+2. **Detail:** `-sV` with the `default`, `vulners` and `vuln` scripts, run only on the ports phase 1 found open, in a single Nmap run.
 
-Scanning only the open ports in phase 2 is much faster than running `-sV -sC` across every port.
+Running version detection and scripts only on open ports, in one pass, is much faster than separate `-sV -sC` and `--script vuln` runs against the default top 1000 ports.
 
 ## Requirements
 
 - Bash 4+
 - [Nmap](https://nmap.org/download.html) 7.80 or newer (for `vulners.nse`)
-- Root privileges (SYN, UDP and OS detection need raw sockets)
+- Root privileges (SYN and UDP scans need raw sockets)
 
 ## Usage
 
@@ -26,35 +26,42 @@ More examples:
 
 ```bash
 sudo ./portScan.sh -iL targets.txt --exclude 10.10.10.1
-sudo ./portScan.sh --vuln 10.10.10.5                  # add safe vuln checks
-sudo ./portScan.sh -p 1-10000 -u 50 -o webscan 10.10.10.0/24
-sudo ./portScan.sh -Pn --no-vulners 192.168.56.101     # host blocks ping, no internet
+sudo ./portScan.sh --ping 10.10.10.0/24              # large range: skip dead hosts first
+sudo ./portScan.sh -u 50 --os 10.10.10.5             # add top 50 UDP ports and OS detection
+sudo ./portScan.sh --min-rate 300 10.10.10.5         # slow or lossy network
+sudo ./portScan.sh --no-vulners 192.168.56.101       # no internet from the scanning host
 ```
 
 ## Options
 
-| Option | Description |
-|--------|-------------|
-| `-iL FILE` | Read targets from a file, one per line |
-| `-o DIR` | Output directory (default `scan_<timestamp>`) |
-| `-p PORTS` | TCP ports for discovery (default all) |
-| `-u N` | Top N UDP ports to include (default 100, `0` to skip UDP) |
-| `-T N` | Nmap timing template 0-5 (default 4) |
-| `--min-rate N` | Send at least N packets per second |
-| `--exclude LIST` | Hosts or ranges to skip |
-| `--vuln` | Also run NSE scripts in both the `vuln` and `safe` categories |
-| `--no-vulners` | Skip `vulners.nse` |
-| `-Pn` | Treat all hosts as up |
-| `-h` | Show help |
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-iL FILE` | | Read targets from a file, one per line |
+| `-o DIR` | `scan_<timestamp>` | Output directory |
+| `-p PORTS` | all | TCP ports for discovery |
+| `--min-rate N` | 1000 | Discovery packets per second floor |
+| `--max-retries N` | 5 | Discovery probe retransmissions |
+| `--max-rtt T` | 1000ms | Discovery max round-trip timeout |
+| `-T N` | 4 | Timing template for phase 2 |
+| `--exclude LIST` | | Hosts or ranges to skip |
+| `--ping` | off | Run host discovery instead of `-Pn` (faster for large ranges) |
+| `-u N` | 0 | Add the top N UDP ports to phase 2 |
+| `--os` | off | Add OS detection (`-O`) |
+| `--all-vuln` | off | Include `vuln` scripts in the `dos` category |
+| `--safe-vuln` | off | Only `vuln` scripts that are also `safe` |
+| `--no-vuln` | off | Skip `vuln` scripts |
+| `--no-vulners` | off | Skip `vulners.nse` |
+| `--script-timeout T` | 3m | Stop any single script after this long |
+| `-h` | | Show help |
 
 ## What runs
 
 | Phase | Nmap options |
 |-------|--------------|
-| 1 | `-sS -p- --open -T4 --reason` |
-| 2 | `-sS -sU -sV -O --osscan-guess --open --script default,vulners` on the open TCP ports plus the top UDP ports |
+| 1 | `-sS -p- --open --min-rate 1000 --max-retries 5 --max-rtt-timeout 1000ms -Pn -v` |
+| 2 | `-sS -sV -T4 --open --script "default or vulners or (vuln and not dos)" --script-timeout 3m -Pn -v` on the open ports |
 
-With `--vuln`, phase 2 uses `--script "(default,vulners) or (vuln and safe)"`. Restricting to the `safe` category keeps out checks that can crash services or lock accounts.
+The `dos` subset of the `vuln` category (for example `http-slowloris-check`) is left out by default. Those checks hold connections open or send malformed traffic, so they are slow and can take a service down. Use `--all-vuln` to include them.
 
 ## Output
 
@@ -63,7 +70,7 @@ scan_<timestamp>/
   results.xml      load this in nmapVisualizer
   results.nmap     same scan, human-readable
   results.gnmap    same scan, grepable
-  discovery.*      phase 1 output
+  ports.*          phase 1 open port list
   scan.log         everything printed during the run
 ```
 
