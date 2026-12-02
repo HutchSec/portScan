@@ -1,0 +1,8 @@
+# Scan output
+scan_*/
+
+# OS and editor files
+.DS_Store
+*.swp
+.vscode/
+.idea/

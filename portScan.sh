@@ -1,6 +1,6 @@
 #!/bin/bash
 # Simple Nmap TCP & UDP Scan Script
-# Usage: sudo ./scan.sh <IP_or_range>
+# Usage: sudo ./portScan.sh <IP_or_range>
 
 if [ "$#" -lt 1 ]; then
   echo "Usage: $0 <IP_or_range>"
