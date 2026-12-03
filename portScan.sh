@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# portScan.sh: two-phase Nmap scan that produces one XML file with
-# everything nmapVisualizer uses (versions, CPEs, OS, NSE output, CVEs).
+# portScan.sh: fast two-phase Nmap scan that produces one XML file with
+# everything nmapVisualizer uses (versions, CPEs, NSE output, CVEs).
 #
-#   Phase 1  fast TCP discovery across all 65535 ports
-#   Phase 2  service/OS detection and NSE scripts on the open TCP ports,
-#            plus the top UDP ports, in a single run -> results.xml
+#   Phase 1  all 65535 TCP ports with aggressive timing  -> ports.*
+#   Phase 2  -sV -sC + vulners + vuln scripts, only on the
+#            ports phase 1 found open                     -> results.*
 #
 # Usage: sudo ./portScan.sh [options] <target> [target...]
 # Run ./portScan.sh -h for options.
@@ -16,12 +16,16 @@ set -euo pipefail
 
 # ---------- defaults ----------
 TCP_PORTS="-"        # phase 1 port spec ("-" = all ports)
-UDP_TOP=100          # top UDP ports for phase 2 (0 disables UDP)
+MIN_RATE=1000
+MAX_RTT="1000ms"
+MAX_RETRIES=5
 TIMING=4
-MIN_RATE=""
+UDP_TOP=0            # top UDP ports to add in phase 2 (0 = no UDP; UDP is slow)
+OS_DETECT=0
 VULNERS=1            # vulners.nse (CVE lookup by CPE via vulners.com)
-SAFE_VULN=0          # NSE scripts in both the "vuln" and "safe" categories
-SKIP_PING=0
+VULN_MODE="nodos"    # nodos = vuln minus dos, all = whole vuln category, safe, none
+SCRIPT_TIMEOUT="3m"  # cap on any single NSE script per host
+SKIP_PING=1          # -Pn by default, like most CTF/lab workflows
 OUT_DIR=""
 TARGET_FILE=""
 EXCLUDE=""
@@ -38,26 +42,39 @@ Usage: sudo $0 [options] <target> [target...]
 
 Targets are anything Nmap accepts: IPs, hostnames, CIDR ranges, 10.0.0.1-20.
 
-Options:
-  -iL FILE        read targets from FILE (one per line)
-  -o DIR          output directory (default: scan_<timestamp>)
-  -p PORTS        TCP ports for discovery (default: all, e.g. 1-1024 or 22,80,443)
-  -u N            top N UDP ports to include (default: $UDP_TOP, 0 to skip UDP)
-  -T N            Nmap timing template 0-5 (default: $TIMING)
-  --min-rate N    send at least N packets per second
-  --exclude LIST  hosts or ranges to exclude (comma-separated)
-  --vuln          also run NSE scripts that are in both the "vuln" and "safe"
-                  categories (adds confirmed findings, takes longer)
-  --no-vulners    skip vulners.nse (it sends product/version CPEs, not IPs,
-                  to vulners.com; use this for offline or restricted networks)
-  -Pn             treat all hosts as up (skip host discovery)
-  -h, --help      show this help
+Speed:
+  --min-rate N      packets per second floor for discovery (default: $MIN_RATE)
+  --max-retries N   probe retransmissions in discovery (default: $MAX_RETRIES)
+  --max-rtt T       max probe round-trip timeout in discovery (default: $MAX_RTT)
+  -T N              timing template 0-5 for phase 2 (default: $TIMING)
+
+Scope:
+  -iL FILE          read targets from FILE (one per line)
+  -p PORTS          TCP ports for discovery (default: all, e.g. 1-1024 or 22,80,443)
+  --exclude LIST    hosts or ranges to exclude (comma-separated)
+  --ping            do host discovery first instead of -Pn (faster for large ranges)
+
+Phase 2 extras:
+  -u N              add the top N UDP ports (default: off; UDP is slow)
+  --os              add OS detection (-O)
+
+Scripts (default: default + vulners + vuln scripts outside the "dos" category,
+which are slow and can crash services):
+  --all-vuln        run the whole "vuln" category, including dos checks
+  --safe-vuln       only run vuln scripts that are also in the "safe" category
+  --no-vuln         skip vuln scripts
+  --script-timeout T  stop any single script after T (default: $SCRIPT_TIMEOUT)
+  --no-vulners      skip vulners.nse (it sends product/version CPEs, not IPs,
+                    to vulners.com; use this for offline or restricted networks)
+
+Other:
+  -o DIR            output directory (default: scan_<timestamp>)
+  -h, --help        show this help
 
 Output (in the output directory):
   results.xml       load this in nmapVisualizer
   results.nmap      human-readable version of the same scan
-  results.gnmap     grepable version
-  discovery.*       phase 1 TCP discovery output
+  ports.nmap        phase 1 open port list
   scan.log          everything printed during the run
 EOF
 }
@@ -72,10 +89,18 @@ while [[ $# -gt 0 ]]; do
     -u) UDP_TOP="${2:?-u needs a number}"; shift 2 ;;
     -T) TIMING="${2:?-T needs 0-5}"; shift 2 ;;
     --min-rate) MIN_RATE="${2:?--min-rate needs a number}"; shift 2 ;;
+    --max-retries) MAX_RETRIES="${2:?--max-retries needs a number}"; shift 2 ;;
+    --max-rtt) MAX_RTT="${2:?--max-rtt needs a time like 1000ms}"; shift 2 ;;
     --exclude) EXCLUDE="${2:?--exclude needs a list}"; shift 2 ;;
-    --vuln) SAFE_VULN=1; shift ;;
+    --os) OS_DETECT=1; shift ;;
+    --vuln) VULN_MODE="nodos"; shift ;;          # default; kept for compatibility
+    --all-vuln) VULN_MODE="all"; shift ;;
+    --script-timeout) SCRIPT_TIMEOUT="${2:?--script-timeout needs a time like 3m}"; shift 2 ;;
+    --safe-vuln) VULN_MODE="safe"; shift ;;
+    --no-vuln) VULN_MODE="none"; shift ;;
     --no-vulners) VULNERS=0; shift ;;
-    -Pn) SKIP_PING=1; shift ;;
+    --ping) SKIP_PING=0; shift ;;
+    -Pn) SKIP_PING=1; shift ;;                   # default; kept for compatibility
     --) shift; TARGETS+=("$@"); break ;;
     -*) die "unknown option: $1 (see -h)" ;;
     *) TARGETS+=("$1"); shift ;;
@@ -86,11 +111,14 @@ done
 [[ -z "$TARGET_FILE" || -r "$TARGET_FILE" ]] || die "cannot read target file: $TARGET_FILE"
 [[ "$UDP_TOP" =~ ^[0-9]+$ ]] || die "-u must be a number"
 [[ "$TIMING" =~ ^[0-5]$ ]] || die "-T must be 0-5"
-[[ -z "$MIN_RATE" || "$MIN_RATE" =~ ^[0-9]+$ ]] || die "--min-rate must be a number"
+[[ "$MIN_RATE" =~ ^[0-9]+$ ]] || die "--min-rate must be a number"
+[[ "$MAX_RETRIES" =~ ^[0-9]+$ ]] || die "--max-retries must be a number"
+[[ "$MAX_RTT" =~ ^[0-9]+(ms|s)?$ ]] || die "--max-rtt must look like 1000ms or 1s"
+[[ "$SCRIPT_TIMEOUT" =~ ^[0-9]+(ms|s|m|h)?$ ]] || die "--script-timeout must look like 90s or 3m"
 [[ "$TCP_PORTS" == "-" || "$TCP_PORTS" =~ ^[0-9,-]+$ ]] || die "-p must look like 1-1024 or 22,80,443"
 
 command -v nmap >/dev/null 2>&1 || die "nmap is not installed (sudo apt install nmap)"
-[[ $EUID -eq 0 ]] || die "run as root: SYN, UDP and OS detection need raw sockets (sudo $0 ...)"
+[[ $EUID -eq 0 ]] || die "run as root: SYN and UDP scans need raw sockets (sudo $0 ...)"
 
 # ---------- setup ----------
 OUT_DIR="${OUT_DIR:-scan_$(date +%Y%m%d_%H%M%S)}"
@@ -98,8 +126,7 @@ mkdir -p "$OUT_DIR"
 # Mirror output to scan.log, without terminal color codes.
 exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >>"$OUT_DIR/scan.log")) 2>&1
 
-COMMON=(-T"$TIMING" --reason)
-[[ -n "$MIN_RATE" ]] && COMMON+=(--min-rate "$MIN_RATE")
+COMMON=(-v --reason)
 [[ -n "$EXCLUDE" ]] && COMMON+=(--exclude "$EXCLUDE")
 [[ $SKIP_PING -eq 1 ]] && COMMON+=(-Pn)
 TARGET_ARGS=()
@@ -107,15 +134,20 @@ TARGET_ARGS=()
 TARGET_ARGS+=("${TARGETS[@]}")
 
 # NSE script selection for phase 2.
+# Nmap rejects comma lists inside boolean expressions, so join with "or".
 SCRIPTS="default"
 if [[ $VULNERS -eq 1 ]]; then
   if nmap --script-help vulners >/dev/null 2>&1; then
-    SCRIPTS+=",vulners"
+    SCRIPTS+=" or vulners"
   else
     warn "vulners.nse not found; CVE lookups will rely on nmapVisualizer's built-in signatures"
   fi
 fi
-[[ $SAFE_VULN -eq 1 ]] && SCRIPTS="($SCRIPTS) or (vuln and safe)"
+case "$VULN_MODE" in
+  nodos) SCRIPTS+=" or (vuln and not dos)" ;;
+  all)  SCRIPTS+=" or vuln" ;;
+  safe) SCRIPTS+=" or (vuln and safe)" ;;
+esac
 
 nmap_services_file() {
   local d
@@ -135,18 +167,23 @@ top_udp_ports() {
 
 log "Targets: ${TARGET_ARGS[*]}"
 log "Output:  $OUT_DIR"
-log "Scripts: $SCRIPTS"
 START=$(date +%s)
 
 # ---------- phase 1: TCP discovery ----------
-log "Phase 1: TCP discovery (ports: ${TCP_PORTS/#-/all})"
-nmap -sS -p"$TCP_PORTS" --open "${COMMON[@]}" -oA "$OUT_DIR/discovery" "${TARGET_ARGS[@]}"
+log "Phase 1: TCP ports ${TCP_PORTS/#-/all} (min-rate $MIN_RATE, max-retries $MAX_RETRIES, max-rtt $MAX_RTT)"
+nmap -sS -p"$TCP_PORTS" --open \
+  --min-rate "$MIN_RATE" --max-retries "$MAX_RETRIES" --max-rtt-timeout "$MAX_RTT" \
+  "${COMMON[@]}" -oA "$OUT_DIR/ports" "${TARGET_ARGS[@]}"
+T1=$(date +%s)
 
-TCP_OPEN=$(grep -oE '[0-9]+/open/tcp' "$OUT_DIR/discovery.gnmap" | cut -d/ -f1 | sort -un | paste -sd, - || true)
-UP_HOSTS=$(grep -E 'Status: Up' "$OUT_DIR/discovery.gnmap" | awk '{print $2}' | sort -u || true)
-
-if [[ -z "$UP_HOSTS" && $SKIP_PING -eq 0 ]]; then
-  warn "no hosts responded to discovery; if they block ping, re-run with -Pn"
+G1="$OUT_DIR/ports.gnmap"
+TCP_OPEN=$(grep -oE '[0-9]+/open/tcp' "$G1" | cut -d/ -f1 | sort -un | paste -sd, - || true)
+# Only hosts with at least one open port go to phase 2. With UDP enabled,
+# every host that answered is included so its UDP ports get checked.
+if [[ "$UDP_TOP" -gt 0 ]]; then
+  HOSTS2=$(grep -E 'Status: Up|Ports:' "$G1" | awk '{print $2}' | sort -u || true)
+else
+  HOSTS2=$(grep -E 'Ports:.*/open/' "$G1" | awk '{print $2}' | sort -u || true)
 fi
 
 UDP_LIST=""
@@ -159,34 +196,25 @@ PORT_SPEC=""
 [[ -n "$TCP_OPEN" ]] && PORT_SPEC="T:$TCP_OPEN"
 [[ -n "$UDP_LIST" ]] && PORT_SPEC="${PORT_SPEC:+$PORT_SPEC,}U:$UDP_LIST"
 
-if [[ -z "$PORT_SPEC" ]]; then
-  warn "no open TCP ports found and UDP is disabled; nothing to fingerprint"
+if [[ -z "$PORT_SPEC" || -z "$HOSTS2" ]]; then
+  warn "no open TCP ports found; try a lower rate (--min-rate 300) or add UDP with -u 100"
   exit 0
 fi
+log "Phase 1 done in $((T1 - START))s: open TCP ports ${TCP_OPEN:-none}"
 
-# Phase 2 targets: hosts that answered in phase 1, or the original list with -Pn.
-PHASE2_TARGETS=()
-if [[ -n "$UP_HOSTS" ]]; then
-  mapfile -t PHASE2_TARGETS <<<"$UP_HOSTS"
-  PHASE2_SKIP=()
-  [[ $SKIP_PING -eq 0 ]] && PHASE2_SKIP=(-Pn)   # already known to be up
-else
-  PHASE2_TARGETS=("${TARGET_ARGS[@]}")
-  PHASE2_SKIP=()
-fi
+mapfile -t PHASE2_TARGETS <<<"$HOSTS2"
 
 SCAN_TYPES=()
 [[ -n "$TCP_OPEN" ]] && SCAN_TYPES+=(-sS)
 [[ -n "$UDP_LIST" ]] && SCAN_TYPES+=(-sU)
+EXTRA=()
+[[ $OS_DETECT -eq 1 ]] && EXTRA+=(-O --osscan-guess)
 
-# ---------- phase 2: services, OS, scripts ----------
-log "Phase 2: version, OS and NSE scripts"
-log "  TCP ports: ${TCP_OPEN:-none}"
-if [[ -n "$UDP_LIST" ]]; then log "  UDP ports: top $UDP_TOP"; else log "  UDP ports: none"; fi
-nmap "${SCAN_TYPES[@]}" -sV -O --osscan-guess \
-  -p "$PORT_SPEC" --open --script "$SCRIPTS" \
-  "${COMMON[@]}" "${PHASE2_SKIP[@]}" \
-  --webxml \
+# ---------- phase 2: versions, scripts, vulns ----------
+log "Phase 2: -sV, scripts: $SCRIPTS${UDP_LIST:+, plus top $UDP_TOP UDP}${EXTRA[*]:+, OS detection}"
+nmap "${SCAN_TYPES[@]}" -sV "${EXTRA[@]}" -T"$TIMING" \
+  -p "$PORT_SPEC" --open --script "$SCRIPTS" --script-timeout "$SCRIPT_TIMEOUT" \
+  -v --reason -Pn --webxml \
   -oA "$OUT_DIR/results" "${PHASE2_TARGETS[@]}"
 
 # ---------- summary ----------
@@ -199,7 +227,7 @@ CVES=$(count grep -oE 'CVE-[0-9]{4}-[0-9]+' "$OUT_DIR/results.xml" | sort -u | w
 VULN=$(count grep -c 'State: VULNERABLE' "$OUT_DIR/results.nmap")
 
 echo
-log "Done in $((END - START))s"
+log "Done in $((END - START))s (discovery $((T1 - START))s, detail $((END - T1))s)"
 cat <<EOF
 
   Hosts with open ports : ${HOSTS:-0}
